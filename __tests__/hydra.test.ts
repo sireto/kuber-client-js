@@ -10,6 +10,9 @@ import { randomBytes } from "crypto";
 import { describe, beforeAll, expect, test } from "vitest";
 import { HydraTestCluster } from "../src/cluster/HydraTestCluster";
 
+// These tests need a running devnet: kuber-hydra/devnet of dQuadrant/kuber, started with
+//   CARDANO_NODE_VERSION=11.2.4 HYDRA_VERSION=2.5.0 ./reset-cluster.sh
+// HYDRA_TESTS=1 runs those that fit the current state of the head, `yarn test:all` goes through all states.
 const run_test=process.env.HYDRA_TESTS?.toLocaleLowerCase() 
 const shouldRunHydraTests = run_test == "true" || run_test == "1" || run_test == "yes" || run_test == "y";
 const dockerHost = process.env.docker_host ?? process.env.DOCKER_HOST ?? "localhost";
@@ -20,7 +23,7 @@ if (!shouldRunHydraTests) {
 } else {
   describe("KuberHydraApiProvider Operations", async () => {
     // Scan devnet folder to configure all 3 participants (alice, bob, carol)
-    const devnetPath = path.join(__dirname, '../../kuber-hydra/devnet');
+    const devnetPath = process.env.DEVNET_PATH ?? path.join(__dirname, '../../kuber-hydra/devnet');
     const participantConfigs = HydraTestCluster.scanDevnetFolder(devnetPath, dockerHost, hydraPort);
     const credentialsPath = path.join(devnetPath, 'credentials');
     const hydraCluster = new HydraTestCluster({ participants: participantConfigs });
@@ -31,7 +34,6 @@ if (!shouldRunHydraTests) {
   let cip30Wallet: SimpleCip30Wallet;
   let walletAddress: string = ""; // Initialize with an empty string
   let nodeAddr = "";
-  await hydraCluster.resetClusterToClosedState()
   let head = await participant1.getKuberHydraApiProvider().queryHead();
   const startHead=head
 
@@ -71,9 +73,8 @@ if (!shouldRunHydraTests) {
 
   }, 20000);
 
-  afterEach(async () => {
-    hydraCluster.resetCluster(startHead.tag)
-  });
+  // Closing a head, opening the next one and waiting for the deposits takes minutes.
+  afterEach(() => hydraCluster.resetCluster(startHead.tag), 1200000);
 
   runTest("query head state", () => {
     expect(head.tag).toBeTruthy();
@@ -110,85 +111,10 @@ if (!shouldRunHydraTests) {
   }, {timeout:200000});
 
 
-    runTestWhen(head.tag === "Initial" || head.tag === "Open","Commit UTxOs",async () => {
-      if (nodeAddr) {
-        const nodeUtxos = await hydra.l1Api.queryUTxOByAddress(nodeAddr);
-        console.log(
-          "Node address",
-          nodeAddr,
-          "value=",
-          nodeUtxos.map((x) => x.txOut.value).reduce((a, b) => a.add(b), new Value(0n)),
-        );
-        if (nodeUtxos.length < 1) {
-          throw new Error(`not enough balance on node Address ${nodeAddr} in l1Chain`);
-        }
-      }
-      // if Initial is not the state of head it should be skipped.
-      const l1Utxos = await hydra.l1Api.queryUTxOByAddress(walletAddress);
-      if (l1Utxos.length === 0) {
-        throw new Error(`not enough balance on ${walletAddress} in l1Chain`);
-      }
-      const initialHydraUtxos = await hydra.queryUtxos()
-
-      const selectedUtxos = l1Utxos.filter((x: UTxO) => x.txOut.value.greaterThan(Value.fromString("4A")));
-      if (selectedUtxos.length === 0) {
-        throw new Error(`not enough balance on ${walletAddress} in l1Chain`);
-      }
-
-      const txIn = selectedUtxos[0].txIn;
-      console.log("Committing",txIn.txHash.toString('hex')+'#'+txIn.index)
-      const commitResult = await hydra.commit({
-        utxos: [`${txIn.txHash.toString("hex")}#${txIn.index}`],
-      });
-      console.log("Tx Being commited", commitResult);
-      const signResult: TxSignResult = await cip30Wallet.signTx(commitResult.cborHex);
-      console.log("Signed Tx", signResult.transaction.toBytes().toString("hex"));
-      await hydra.l1Api.submitTx(signResult.transaction.toBytes().toString("hex"));
-
-      console.log("Submitted Commit transaction :" + commitResult.hash);
-      console.log("Waiting up to  360 secs for confirmation ...");
-      
-      await hydra.l1Api.waitForUtxoConsumption(selectedUtxos[0].txIn, 360000);
-      await hydra.waitWhile(async (head)=>{
-          const hydraUtxos = await hydra.queryUtxos()
-          return head.contents.coordinatedHeadState.pendingDeposits !=null
-                  || (hydraUtxos.length > initialHydraUtxos.length)
-      })
-
-    },
-    { timeout: 440000 },
-  );
-
-    runTestWhen(head.tag === "Open", "build and submit transaction", async () => {
-    const transaction = {
-      outputs: [
-        { address: walletAddress, value: "3A" },
-        { address: walletAddress, value: "3A" }
-      ],
-      changeAddress: walletAddress,
-    };
-    const submitResult=await hydra.buildAndSubmitWithWallet(cip30Wallet, transaction);
-    const utxo = await hydra.queryUTxOByTxIn(submitResult.transaction.hash().toString("hex") + "#0");
-    console.log("utxo : ",utxo)
-    expect(utxo.length).toBeGreaterThan(0)
-  
-  });
-
-  runTestWhen(
-    head.tag === "Idle",
-    "Initialize Head",
-    async function () {
-      const result = await hydra.initialize(true);
-      expect(result).to.exist;
-      console.log("Head initialization result", result);
-      hydra.waitForHeadState("Initial", 180000);
-    },
-    { timeout: 2000000 },
-  );
-
-
+  // Before the commit test, which needs funds on layer 1.
   runTestWhen(["Open"].includes(head.tag), "Decommit UTxOs", async () => {
     const utxos = await hydra.queryUTxOByAddress(walletAddress);
+    const l1Utxos = await hydra.l1Api.queryUTxOByAddress(walletAddress);
     console.log("Address utxos",Array.from(utxos.keys()))
     // Filter the commits of current wallet
 
@@ -214,11 +140,83 @@ if (!shouldRunHydraTests) {
 
     console.log("Decommit Result:", decommitResult);
     await hydra.waitForUtxoConsumption(utxos[0].txIn)
-    await hydra.waitWhile(async (head) =>{
-      return head.contents.coordinatedHeadState.confirmedSnapshot.snapshot.utxoToDecommit != null
-    })    
-    
-  }, { timeout: 240000 });
+    await vi.waitFor(async () => {
+      expect((await hydra.l1Api.queryUTxOByAddress(walletAddress)).length).toBeGreaterThan(l1Utxos.length)
+    }, { timeout: 180000, interval: 4000 })
+  }, { timeout: 300000 });
+
+    runTestWhen(head.tag === "Initial" || head.tag === "Open","Commit UTxOs",async () => {
+      if (nodeAddr) {
+        const nodeUtxos = await hydra.l1Api.queryUTxOByAddress(nodeAddr);
+        console.log(
+          "Node address",
+          nodeAddr,
+          "value=",
+          nodeUtxos.map((x) => x.txOut.value).reduce((a, b) => a.add(b), new Value(0n)),
+        );
+        if (nodeUtxos.length < 1) {
+          throw new Error(`not enough balance on node Address ${nodeAddr} in l1Chain`);
+        }
+      }
+      // if Initial is not the state of head it should be skipped.
+      const l1Utxos = await hydra.l1Api.queryUTxOByAddress(walletAddress);
+      if (l1Utxos.length === 0) {
+        throw new Error(`not enough balance on ${walletAddress} in l1Chain`);
+      }
+
+      const selectedUtxos = l1Utxos.filter((x: UTxO) => x.txOut.value.greaterThan(Value.fromString("4A")));
+      if (selectedUtxos.length === 0) {
+        throw new Error(`not enough balance on ${walletAddress} in l1Chain`);
+      }
+
+      const txIn = selectedUtxos[0].txIn;
+      const utxo = `${txIn.txHash.toString("hex")}#${txIn.index}`;
+      console.log("Committing", utxo)
+      const commitResult = await hydra.commit({ utxos: [utxo] });
+      console.log("Tx Being commited", commitResult);
+      const signResult: TxSignResult = await cip30Wallet.signTx(commitResult.cborHex);
+      console.log("Signed Tx", signResult.transaction.toBytes().toString("hex"));
+      await hydra.l1Api.submitTx(signResult.transaction.toBytes().toString("hex"));
+
+      console.log("Submitted Commit transaction :" + commitResult.hash);
+      console.log("Waiting up to  360 secs for confirmation ...");
+      
+      await hydra.l1Api.waitForUtxoConsumption(selectedUtxos[0].txIn, 360000);
+      // An Initial head opens only after the commits of the other parties.
+      if (head.tag === "Open") {
+        await hydra.waitForCommit([utxo], 600000, true);
+      }
+    },
+    { timeout: 1000000 },
+  );
+
+    runTestWhen(head.tag === "Open", "build and submit transaction", async () => {
+    const transaction = {
+      outputs: [
+        { address: walletAddress, value: "3A" },
+        { address: walletAddress, value: "3A" }
+      ],
+      changeAddress: walletAddress,
+    };
+    const submitResult=await hydra.buildAndSubmitWithWallet(cip30Wallet, transaction);
+    const utxo = await hydra.queryUTxOByTxIn(submitResult.transaction.hash().toString("hex") + "#0");
+    console.log("utxo : ",utxo)
+    expect(utxo.length).toBeGreaterThan(0)
+  
+  });
+
+  runTestWhen(
+    head.tag === "Idle" || head.tag === "Finalized",
+    "Initialize Head",
+    async function () {
+      const result = await hydra.initialize(true);
+      expect(result).to.exist;
+      console.log("Head initialization result", result);
+      await hydra.waitForHeadState(["Initial", "Open"], 180000);
+    },
+    { timeout: 2000000 },
+  );
+
 
   runTestWhen(head.tag == "Open", "Close Head", async () => {
     const doTest = async ()=>{
@@ -243,7 +241,7 @@ if (!shouldRunHydraTests) {
     
     const fanoutResult = await hydra.fanout(true);
     console.log("Fanout Result", fanoutResult);
-    await hydra.waitForHeadState("Idle", 180000, true);
+    await hydra.waitForHeadState(["Idle", "Finalized"], 180000, true);
   }, { timeout: 1200000 });
 
   });

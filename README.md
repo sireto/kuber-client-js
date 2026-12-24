@@ -161,4 +161,39 @@ async function main() {
 Promise.resolve(main());
 ```
 
+#### Hydra 1 and Hydra 2
+
+The client works with both. For Hydra 2, use Kuber 4.3.0 or newer. What is different there:
+
+- `initialize()` opens the head directly. The state `Initial` and `abort()` belong to Hydra 1.
+- A commit is a deposit into the open head. `waitForCommit()` waits until the UTxOs are in the head.
+- After the fan-out the head is `Finalized`, not `Idle`. A large fan-out goes through `FanoutProgress`.
+
+```js
+const { KuberHydraApiProvider } = require("kuber-client");
+
+async function main() {
+    const hydra = new KuberHydraApiProvider("http://localhost:8081");
+
+    await hydra.initialize(true);
+    await hydra.waitForHeadState("Open");
+
+    const utxos = ["<transaction hash>#0"];
+    const commitTx = await hydra.commit({ utxos });
+    // Sign commitTx and submit it with hydra.l1Api.submitTx(), then wait longer than the deposit period:
+    await hydra.waitForCommit(utxos, 600000);
+
+    await hydra.close(true);
+    // After the contestation deadline. Several states make the code work with both versions:
+    await hydra.fanout(true);
+    await hydra.waitForHeadState(["Finalized", "Idle"]);
+}
+
+Promise.resolve(main());
+```
+
+### Retries
+
+A provider repeats requests if you pass `{ maxRetries: 3, delayInMS: 500 }` as its last argument.
+It does so after no answer, status 429 and status 5xx, but not after an error that Kuber itself reports, such as `InsufficientInput`.
 

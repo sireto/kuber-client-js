@@ -17,8 +17,6 @@ const ErrorStatusCodes = {
   ETIMEDOUT: 408,
 };
 
-// retry in 429, all 500s except 503
-
 export async function handleApiError<T>(
   promiseFactory: () => Promise<T>,
   log: string,
@@ -65,7 +63,7 @@ export async function handleApiError<T>(
         );
       }
 
-      if (retryError(errorMessage.status)) {
+      if (retryError(error, errorMessage.status)) {
         // handle proper logging
         logError(errorMessage, error, log, attempt, maxRetries);
         // Stop retrying if max retries are reached
@@ -104,8 +102,16 @@ export function apiError(message: string, data: any, status: number): APIError {
   return new APIError(message, status, { data: data });
 }
 
-const retryError = (status: number) => {
-  return status == 429 || (status >= 500 && status != 503);
+// Retries after 429, 5xx and no answer (ETIMEDOUT: no connection), but not after our own timeout (ECONNABORTED):
+// the server may still carry out the request.
+const retryError = (error: any, status: number) => {
+  const body = error.response?.data;
+  // An error that Kuber itself reports, also with status 500. The same request would fail again,
+  // unless Kuber could not reach its Cardano node.
+  if (typeof body?.message == "string" && typeof body?.type == "string" && body.type != "ConnectionError") {
+    return false;
+  }
+  return status == 429 || status >= 500 || error.code == "ETIMEDOUT";
 };
 
 const logError = (errorMessage: APIError, error: any, log: string, attempt: number, maxRetries: number) => {

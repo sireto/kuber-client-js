@@ -4,12 +4,12 @@ import { execSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 
-const devnetPath = path.join(__dirname, '../../../kuber-hydra/devnet');
+const devnetPath = process.env.DEVNET_PATH ?? path.join(__dirname, '../../../kuber-hydra/devnet');
 const dockerHost = process.env.docker_host ?? process.env.DOCKER_HOST ?? 'localhost';
 const hydraPort = Number(process.env.HYDRA_PORT ?? process.env.hydra_port ?? 8082);
 const participantConfigs = HydraTestCluster.scanDevnetFolder(devnetPath, dockerHost, hydraPort);
 
-const hydraStates: HydraHeadState[] = ["Initial", "Open", "Closed"];
+const hydraStates: HydraHeadState[] = ["Idle", "Initial", "Open", "Closed"];
 const testResultsDir = "test-results";
 
 async function runTestsWithClusterReset() {
@@ -26,6 +26,8 @@ async function runTestsWithClusterReset() {
     const hydraCluster = new HydraTestCluster({ participants: participantConfigs });
 
     try {
+      // The tests of the state before blocked the event loop. Let it notice which connections the server has closed.
+      await new Promise((resolve) => setTimeout(resolve, 1000));
       await hydraCluster.resetCluster(state);
       console.log(`Cluster successfully reset to ${state} state.`);
 

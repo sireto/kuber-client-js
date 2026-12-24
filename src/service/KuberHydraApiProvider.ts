@@ -50,7 +50,8 @@ export class KuberHydraApiProvider extends KuberProvider {
     return await get(this.axios, "KuberHydraService.queryHead", request, this.retry);
   }
 
-  async queryHeadState(): Promise<{ state: HydraHeadState }> {
+  /** Rely on `state`. The `message` is a text for people, and older versions of Kuber do not have one for every state. */
+  async queryHeadState(): Promise<{ state: HydraHeadState; message: string }> {
     const request = `/hydra/query/state`;
     return await get(this.axios, "KuberHydraService.queryHeadState", request, this.retry);
   }
@@ -70,11 +71,13 @@ export class KuberHydraApiProvider extends KuberProvider {
     return await post(this.axios, "KuberHydraService.fanout", request, null, this.retry);
   }
 
+  /** Hydra 1 only: a head of Hydra 2 opens directly and cannot be aborted. */
   async abort(wait: boolean = false) {
     const request = `/hydra/abort?wait=${wait}`;
     return await post(this.axios, "KuberHydraService.abort", request, null, this.retry);
   }
 
+  /** With Hydra 2 a commit is a deposit into the open head. Use `waitForCommit` before spending the UTxOs there. */
   async commit(utxos: Commit, submit: boolean = false): Promise<CommonTxObject> {
     const request = `/hydra/commit?submit=${submit}`;
     return await post(this.axios, "KuberHydraService.commit", request, utxos, this.retry);
@@ -122,31 +125,34 @@ export class KuberHydraApiProvider extends KuberProvider {
   }
 
   /**
-   * Waits for the head state to reach a specific state.
+   * Waits for the head state to reach a specific state, or one of several.
+   * For example `["Idle", "Finalized"]` after a fan-out: Hydra 1 ends in the first, Hydra 2 in the second.
    *
-   * @param expectedState - The expected head state (e.g., "Initializing", "Open").
+   * @param expectedState - The expected head state (e.g., "Open"), or a list of which any will do.
    * @param timeoutMs - Timeout in milliseconds.
    * @param pollIntervalMs - Polling interval in milliseconds (default: 4000ms).
    * @param logPoll - If true, logs the polling status.
    * @returns A Promise that resolves with the total time spent waiting in milliseconds if the head state matches, or rejects on timeout.
    */
   async waitForHeadState(
-    expectedState: HydraHeadState,
+    expectedState: HydraHeadState | HydraHeadState[],
     timeoutMs: number = 80000,
     logPoll: boolean = false,
     pollIntervalMs: number = 4000,
   ): Promise<number> {
     const start = Date.now();
+    const expected = [expectedState].flat();
+    const expectedNames = expected.join('" or "');
 
     while (Date.now() - start < timeoutMs) {
       try {
         const headState = await this.queryHeadState();
 
         if (logPoll) {
-          console.log(`Polling head state: Expected "${expectedState}", Current "${headState.state}".`);
+          console.log(`Polling head state: Expected "${expectedNames}", Current "${headState.state}".`);
         }
 
-        if (headState.state === expectedState) {
+        if (expected.includes(headState.state)) {
           console.log("Reached state:"+headState.state)
           return Date.now() - start;
         }
@@ -158,12 +164,52 @@ export class KuberHydraApiProvider extends KuberProvider {
       await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
     }
     const headState = await this.queryHeadState();
-    if (headState.state === expectedState) {
+    if (expected.includes(headState.state)) {
       return Date.now() - start;
     }
     throw new Error(
-      `Timeout: Head state did not reach "${expectedState}" within ${timeoutMs / 1000} seconds, current state is ${headState.state}.`,
+      `Timeout: Head state did not reach "${expectedNames}" within ${timeoutMs / 1000} seconds, current state is ${headState.state}.`,
     );
+  }
+
+  /**
+   * Waits until committed UTxOs are in the head. They keep their transaction hash and index there.
+   * Hydra 2 takes them in after the deposit period of the Hydra nodes.
+   *
+   * @param utxos - The UTxOs that were passed to `commit`.
+   * @param timeoutMs - Timeout in milliseconds (default: 600000ms). Must be longer than the deposit period.
+   * @param logPoll - If true, logs the polling status.
+   * @param pollIntervalMs - Polling interval in milliseconds (default: 4000ms).
+   * @returns A Promise that resolves with the total time spent waiting in milliseconds, or rejects on timeout.
+   */
+  async waitForCommit(
+    utxos: string[],
+    timeoutMs: number = 600000,
+    logPoll: boolean = false,
+    pollIntervalMs: number = 4000,
+  ): Promise<number> {
+    const start = Date.now();
+    let missing = utxos;
+
+    while (Date.now() - start < timeoutMs) {
+      try {
+        const found = await Promise.all(missing.map((utxo) => this.queryUTxOByTxIn(utxo)));
+        missing = missing.filter((_, i) => found[i].length === 0);
+
+        if (logPoll) {
+          console.log(`Polling for committed UTxOs: ${missing.length} of ${utxos.length} not in the head yet.`);
+        }
+
+        if (missing.length === 0) {
+          return Date.now() - start;
+        }
+      } catch (err: any) {
+        console.warn(`Error while querying committed UTxOs:`, err.message);
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+    }
+    throw new Error(`Timeout: Not in the head within ${timeoutMs / 1000} seconds: ${missing.join(", ")}.`);
   }
 
   /**

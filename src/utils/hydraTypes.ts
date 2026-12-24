@@ -1,6 +1,13 @@
 import { CommonTxObject } from "libcardano-wallet";
 
-export type HydraHeadState = "Initial" | "Idle" | "Closed" | "Contested" | "Open";
+export type HydraHeadState =
+  | "Idle"
+  | "Initial" // Hydra 1 only. Hydra 2 opens the head directly
+  | "Open"
+  | "Closed"
+  | "Contested"
+  | "FanoutProgress" // a fan-out in several steps
+  | "Finalized"; // after the fan-out. Hydra 1 is Idle again instead
 
 export type ScriptData =
   | DatumInt
@@ -52,7 +59,7 @@ export interface RecordedAt {
 }
 
 export interface ChainState {
-  recordedAt: RecordedAt;
+  recordedAt: RecordedAt | null;
   spendableUTxO: Record<string, UTxOEntry>;
 }
 
